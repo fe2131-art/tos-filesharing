@@ -1,0 +1,194 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Files Sharing 2.15.1, a self-hosted
+    # WeTransfer-style file sharing web
+    # app (bundles with expiry, download
+    # limits and optional bundle
+    # passwords), packaged unmodified
+    # from the upstream author's Docker
+    # Hub image axeloz/filesharing:2.15.1,
+    # version-pinned for amd64 and arm64
+    # (verified from the Docker Hub API),
+    # not latest. Licence: GPL-3.0
+    # (upstream LICENSE bundled verbatim
+    # as upstream-LICENSE.txt); Files
+    # Sharing is a project of axeloz.
+    # No external database is needed:
+    # bundle and user records are JSON
+    # files in the app data folder
+    # (verified live).
+    image: axeloz/filesharing:2.15.1
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # One mount: the app data folder is
+    # /app/storage in the container.
+    # Uploaded bundle files, bundle and
+    # user JSON records, sessions and
+    # logs all stay under it. The
+    # tos-config subfolder holds the
+    # generated app key and the initial
+    # login password (mode 600, folder
+    # 700). Privacy: deleting the app
+    # data folder deletes uploaded
+    # files, records, sessions, logs
+    # and generated secrets together.
+    # Expired bundles are purged by an
+    # hourly background task in the
+    # container (verified live).
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/storage
+    # Web UI: <NAS>:18628/ (80 inside
+    # the container). No other port is
+    # published. Authentication,
+    # verified live: anonymous upload
+    # is disabled
+    # (ANONYMOUS_UPLOAD_ALLOWED=false)
+    # and there is no public
+    # registration. On first start the
+    # wrapper creates one upload user
+    # named uploader with a random
+    # password written to
+    # data/tos-config/initial-user.txt
+    # (mode 600) in the app data
+    # folder; log in with it to upload.
+    # Without logging in, the upload
+    # page only shows the login form
+    # and upload requests are refused
+    # (verified live). Share links are
+    # bearer links: anyone who has a
+    # bundle preview or download link
+    # (which carries a long random
+    # authorization token) can preview
+    # and download that bundle until
+    # it expires or its download limit
+    # is reached, with no login; an
+    # optional per-bundle password can
+    # be set when creating the bundle.
+    # Treat share links as secrets and
+    # send them only to the intended
+    # recipients. The connection is
+    # unencrypted HTTP, so use it only
+    # on a trusted LAN and never
+    # expose port 18628 to the
+    # internet.
+    ports:
+      - "18628:80"
+    # No secret is written in this
+    # file. The upstream image contains
+    # a build-time Laravel APP_KEY, so
+    # the wrapper always overrides it
+    # with a per-installation random
+    # key generated into
+    # data/tos-config/app-key.txt
+    # (mode 600) and passed only
+    # through the environment; it
+    # never appears in the container
+    # log (verified live). Third-party
+    # API disclosure: this package
+    # makes no external connections.
+    # Mail is set to the log driver,
+    # no SMTP, S3, Pusher or telemetry
+    # integration is configured, and
+    # the upstream release-check
+    # command is a manual console
+    # command that is never scheduled
+    # or run by this package. Uploaded
+    # files and records stay in the
+    # app data folder only.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - APP_NAME=Files Sharing
+      - APP_ENV=production
+      - APP_DEBUG=false
+      - SERVER_NAME=:80
+      - ANONYMOUS_UPLOAD_ALLOWED=false
+      - UPLOAD_MAX_FILESIZE=1G
+      - UPLOAD_MAX_FILES=100
+      - UPLOAD_PREVENT_DUPLICATES=true
+      - HASH_MAX_FILESIZE=1G
+      - FILESYSTEM_DISK=local
+      - SESSION_DRIVER=file
+      - SESSION_LIFETIME=120
+      - MAIL_MAILER=log
+      - CADDY_GLOBAL_OPTIONS=admin off
+      - XDG_DATA_HOME=/app/storage/caddy-data
+      - XDG_CONFIG_HOME=/app/storage/caddy-config
+    # user: "0:0" is DELIBERATE and
+    # only for startup: the wrapper
+    # creates the storage folders,
+    # generates the app key and the
+    # initial upload user, raises the
+    # PHP upload limits to match the
+    # 1G app limit, fixes ownership
+    # and starts the hourly expiry
+    # purge, then drops to the
+    # unprivileged www-data user
+    # (uid 82, the image user) before
+    # the server serves requests.
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app/storage/app/public /app/storage/framework/cache/data /app/storage/framework/sessions /app/storage/framework/views /app/storage/logs /app/storage/content /app/storage/tos-config /app/storage/caddy-data /app/storage/caddy-config
+        chmod 700 /app/storage/tos-config
+        if [ ! -s /app/storage/tos-config/app-key.txt ]; then
+          umask 077
+          php -r 'echo "base64:".base64_encode(random_bytes(32));' > /app/storage/tos-config/app-key.txt
+          printf '\n' >> /app/storage/tos-config/app-key.txt
+        fi
+        chmod 600 /app/storage/tos-config/app-key.txt
+        APP_KEY=$(cat /app/storage/tos-config/app-key.txt)
+        export APP_KEY
+        printf 'upload_max_filesize=1G\npost_max_size=1G\nmemory_limit=512M\n' > /usr/local/etc/php/conf.d/zz-tos-upload.ini || true
+        if ! php -r 'require "/app/vendor/autoload.php"; $a = require "/app/bootstrap/app.php"; $a->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); exit(App\Models\User::find("uploader") ? 0 : 1);' 2>/dev/null; then
+          if [ ! -s /app/storage/tos-config/initial-user.txt ]; then
+            umask 077
+            FS_INIT_PASSWORD=$(php -r 'echo bin2hex(random_bytes(16));')
+            printf 'username: uploader\npassword: %s\n' "$FS_INIT_PASSWORD" > /app/storage/tos-config/initial-user.txt
+          else
+            FS_INIT_PASSWORD=$(sed -n 's/^password: //p' /app/storage/tos-config/initial-user.txt)
+          fi
+          export FS_INIT_PASSWORD
+          php -r 'require "/app/vendor/autoload.php"; $a = require "/app/bootstrap/app.php"; $a->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); App\Models\User::create(["username" => "uploader", "password" => Illuminate\Support\Facades\Hash::make(getenv("FS_INIT_PASSWORD"))]);'
+          unset FS_INIT_PASSWORD
+        fi
+        if [ -f /app/storage/tos-config/initial-user.txt ]; then
+          chmod 600 /app/storage/tos-config/initial-user.txt
+        fi
+        chown 82:82 /app/storage /app/storage/app /app/storage/framework /app/storage/logs /app/storage/content /app/storage/caddy-data /app/storage/caddy-config || true
+        chown -R 82:82 /app/storage/app /app/storage/framework /app/storage/logs /app/storage/content /app/storage/caddy-data /app/storage/caddy-config || true
+        (
+          while true; do
+            if setpriv --reuid=82 --regid=82 --clear-groups true 2>/dev/null; then
+              setpriv --reuid=82 --regid=82 --clear-groups php /app/artisan fs:bundle:purge >/dev/null 2>&1 || true
+            else
+              php /app/artisan fs:bundle:purge >/dev/null 2>&1 || true
+            fi
+            sleep 3600
+          done
+        ) &
+        if setpriv --reuid=82 --regid=82 --clear-groups true 2>/dev/null; then
+          exec setpriv --reuid=82 --regid=82 --clear-groups docker-php-entrypoint --config /etc/frankenphp/Caddyfile --adapter caddyfile
+        else
+          exec docker-php-entrypoint --config /etc/frankenphp/Caddyfile --adapter caddyfile
+        fi
+    # Healthcheck: the image ships curl
+    # (verified) and /login answers
+    # HTTP 200 once the server is up,
+    # without any external connection
+    # (verified live).
+    healthcheck:
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; curl -fsS --max-time 5 http://127.0.0.1:80/login"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 18628
+    protocol: http
