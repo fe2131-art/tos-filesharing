@@ -86,7 +86,7 @@ services:
     # through the environment; it
     # never appears in the container
     # log (verified live). Third-party
-    # API disclosure: this package
+    # API disclosure: the server
     # makes no external connections.
     # Mail is set to the log driver,
     # no SMTP, S3, Pusher or telemetry
@@ -94,9 +94,12 @@ services:
     # the upstream release-check
     # command is a manual console
     # command that is never scheduled
-    # or run by this package. Uploaded
-    # files and records stay in the
-    # app data folder only.
+    # or run by this package. The
+    # upload page loads its Markdown
+    # editor (EasyMDE) from the
+    # jsDelivr CDN in your browser.
+    # Uploaded files and records stay
+    # in the app data folder only.
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - APP_NAME=Files Sharing
@@ -115,19 +118,23 @@ services:
       - CADDY_GLOBAL_OPTIONS=admin off
       - XDG_DATA_HOME=/app/storage/caddy-data
       - XDG_CONFIG_HOME=/app/storage/caddy-config
-    # user: "0:0" is DELIBERATE and
-    # only for startup: the wrapper
-    # creates the storage folders,
-    # generates the app key and the
-    # initial upload user, raises the
+    # Non-root (V1 rectification):
+    # the wrapper creates the
+    # storage folders, generates
+    # the app key and the initial
+    # upload user, tries to raise the
     # PHP upload limits to match the
-    # 1G app limit, fixes ownership
-    # and starts the hourly expiry
-    # purge, then drops to the
+    # 1G app limit (best effort: the
+    # config directory may not be
+    # writable as uid 82) and starts the
+    # hourly expiry purge in the
+    # app data folder (which the
+    # installer gives to uid 82),
+    # and the server runs as the
     # unprivileged www-data user
-    # (uid 82, the image user) before
-    # the server serves requests.
-    user: "0:0"
+    # (uid 82, the image user),
+    # never as root.
+    user: "82:82"
     entrypoint:
       - /bin/sh
       - -c
@@ -144,23 +151,21 @@ services:
         APP_KEY=$(cat /app/storage/tos-config/app-key.txt)
         export APP_KEY
         printf 'upload_max_filesize=1G\npost_max_size=1G\nmemory_limit=512M\n' > /usr/local/etc/php/conf.d/zz-tos-upload.ini || true
-        if ! php -r 'require "/app/vendor/autoload.php"; $a = require "/app/bootstrap/app.php"; $a->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); exit(App\Models\User::find("uploader") ? 0 : 1);' 2>/dev/null; then
+        if ! php -r 'require "/app/vendor/autoload.php"; $$a = require "/app/bootstrap/app.php"; $$a->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); exit(App\Models\User::find("uploader") ? 0 : 1);' 2>/dev/null; then
           if [ ! -s /app/storage/tos-config/initial-user.txt ]; then
             umask 077
             FS_INIT_PASSWORD=$(php -r 'echo bin2hex(random_bytes(16));')
-            printf 'username: uploader\npassword: %s\n' "$FS_INIT_PASSWORD" > /app/storage/tos-config/initial-user.txt
+            printf 'username: uploader\npassword: %s\n' "$${FS_INIT_PASSWORD}" > /app/storage/tos-config/initial-user.txt
           else
             FS_INIT_PASSWORD=$(sed -n 's/^password: //p' /app/storage/tos-config/initial-user.txt)
           fi
           export FS_INIT_PASSWORD
-          php -r 'require "/app/vendor/autoload.php"; $a = require "/app/bootstrap/app.php"; $a->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); App\Models\User::create(["username" => "uploader", "password" => Illuminate\Support\Facades\Hash::make(getenv("FS_INIT_PASSWORD"))]);'
+          php -r 'require "/app/vendor/autoload.php"; $$a = require "/app/bootstrap/app.php"; $$a->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); App\Models\User::create(["username" => "uploader", "password" => Illuminate\Support\Facades\Hash::make(getenv("FS_INIT_PASSWORD"))]);'
           unset FS_INIT_PASSWORD
         fi
         if [ -f /app/storage/tos-config/initial-user.txt ]; then
           chmod 600 /app/storage/tos-config/initial-user.txt
         fi
-        chown 82:82 /app/storage /app/storage/app /app/storage/framework /app/storage/logs /app/storage/content /app/storage/caddy-data /app/storage/caddy-config || true
-        chown -R 82:82 /app/storage/app /app/storage/framework /app/storage/logs /app/storage/content /app/storage/caddy-data /app/storage/caddy-config || true
         (
           while true; do
             if setpriv --reuid=82 --regid=82 --clear-groups true 2>/dev/null; then
